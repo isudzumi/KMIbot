@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "kmibot",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "vars": {
+    "ANTHROPIC_MODEL": "claude-opus-5-6",
+    "ANTHROPIC_EFFORT": "low",
+    // この言葉で始まる発言にも反応する。空ならメンションだけに反応する
+    "MAGIC_KEYWORD": ""
+  },
+  "secrets": {
+    "required": ["LINE_ACCESS_TOKEN", "LINE_CHANNEL_SECRET", "ANTHROPIC_API_KEY"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "kmibot",
+      // `npx wrangler d1 create kmibot` が表示するIDに置き換える
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "queues": {
+    "producers": [{ "binding": "QUESTIONS", "queue": "kmibot-questions" }],
+    "consumers": [
+      {
+        "queue": "kmibot-questions",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_retries": 2
+      }
+    ]
+  }
+}

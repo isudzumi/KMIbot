@@ -1,3 +1,0 @@
-[submodule "model/pretrained_model"]
-	path = model/pretrained_model
-	url = https://huggingface.co/rinna/japanese-gpt2-small
