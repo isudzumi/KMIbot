@@ -1,14 +1,14 @@
 node_modules/
-.wrangler/
-dist/
+cdk.out/
+cdk.context.json
 coverage/
 
 # 秘密情報
-.dev.vars*
 .env*
 .envrc
 
 # トーク履歴と、そこから作ったデータ。絶対にコミットしない
 data/
 *.txt
-/*.sql
+*.json.gz
+persona.json

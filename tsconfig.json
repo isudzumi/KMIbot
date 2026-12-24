@@ -2,15 +2,16 @@
   "compilerOptions": {
     "target": "es2024",
     "lib": ["es2024"],
-    "module": "esnext",
-    "moduleResolution": "bundler",
-    "types": ["@cloudflare/workers-types", "@cloudflare/vitest-plugin/types", "node"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node", "aws-lambda"],
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "scripts", "test", "vitest.config.ts"]
+  "include": ["src", "scripts", "infra", "test"]
 }

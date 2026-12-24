@@ -1,65 +1,116 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import type { Image } from "./store.ts";
+
 export interface LineEvent {
   type: string;
   webhookEventId: string;
   timestamp: number;
   replyToken?: string;
   source?: { type: string; groupId?: string; userId?: string };
-  message?: {
-    id: string;
-    type: string;
-    text?: string;
-    quotedMessageId?: string;
-    mention?: { mentionees: { index: number; length: number; isSelf?: boolean }[] };
-  };
+  message?: LineMessage;
   unsend?: { messageId: string };
 }
 
+export interface LineMessage {
+  id: string;
+  type: string;
+  text?: string;
+  quotedMessageId?: string;
+  mention?: { mentionees: { index: number; length: number; isSelf?: boolean }[] };
+  contentProvider?: { type: string };
+  packageId?: string;
+  stickerId?: string;
+  keywords?: string[];
+}
+
+export type OutgoingMessage =
+  | { type: "text"; text: string }
+  | { type: "image"; originalContentUrl: string; previewImageUrl: string };
+
 const API = "https://api.line.me/v2/bot";
-const MAX_TEXT = 5000;
+const CONTENT_API = "https://api-data.line.me/v2/bot";
 
-export async function verifySignature(body: string, signature: string, secret: string): Promise<boolean> {
-  const encoder = new TextEncoder();
-  let expected: Uint8Array<ArrayBuffer>;
-  try {
-    expected = Uint8Array.from(atob(signature), (c) => c.charCodeAt(0));
-  } catch {
-    return false;
-  }
-  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  return crypto.subtle.verify("HMAC", key, expected, encoder.encode(body));
+const hmac = (secret: string, data: string) => createHmac("sha256", secret).update(data).digest();
+
+function sameBytes(a: Buffer, b: Buffer): boolean {
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-function post(token: string, path: string, body: unknown): Promise<Response> {
-  return fetch(`${API}${path}`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+export function verifySignature(body: string, signature: string, secret: string): boolean {
+  return sameBytes(hmac(secret, body), Buffer.from(signature, "base64"));
 }
 
-/**
- * 応答メッセージを送り、送ったメッセージのIDを返す。
- * 応答トークンは約1分で切れるので、切れていたらプッシュメッセージで送る（無料枠の通数を使う）。
- */
-export async function send(token: string, to: { replyToken: string; groupId: string }, text: string): Promise<string | null> {
-  const messages = [{ type: "text", text: text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT - 1)}…` : text }];
-  let response = await post(token, "/message/reply", { replyToken: to.replyToken, messages });
-  if (response.status === 400) {
-    console.warn("応答メッセージを送れないためプッシュで送ります", await response.text());
-    response = await post(token, "/message/push", { to: to.groupId, messages });
-  }
-  if (!response.ok) throw new Error(`LINEへの送信に失敗: ${response.status} ${await response.text()}`);
-  const { sentMessages } = await response.json<{ sentMessages?: { id: string }[] }>();
-  return sentMessages?.[0]?.id ?? null;
+/** bot が送る画像の URL。知っている人だけが開けるように署名をつける。 */
+export function imagePath(id: number, preview: boolean, secret: string): string {
+  const name = `${id}${preview ? "-preview" : ""}`;
+  return `/images/${name}/${hmac(secret, `image:${name}`).toString("base64url")}`;
 }
 
-export async function fetchMemberName(token: string, groupId: string, userId: string): Promise<string | null> {
-  const response = await fetch(`${API}/group/${groupId}/member/${userId}`, {
-    headers: { authorization: `Bearer ${token}` },
-  });
-  if (!response.ok) {
-    console.warn("メンバー名を取得できません", response.status);
-    return null;
+export function parseImagePath(path: string, secret: string): { id: number; preview: boolean } | null {
+  const m = /^\/images\/(\d+)(-preview)?\/([\w-]+)$/.exec(path);
+  if (!m) return null;
+  const image = { id: Number(m[1]), preview: m[2] !== undefined };
+  return sameBytes(Buffer.from(imagePath(image.id, image.preview, secret)), Buffer.from(path)) ? image : null;
+}
+
+export class LineClient {
+  readonly #token: string;
+
+  constructor(token: string) {
+    this.#token = token;
   }
-  return (await response.json<{ displayName: string }>()).displayName;
+
+  #fetch(url: string, init: RequestInit = {}): Promise<Response> {
+    return fetch(url, {
+      ...init,
+      headers: { authorization: `Bearer ${this.#token}`, ...(init.body ? { "content-type": "application/json" } : {}) },
+      signal: AbortSignal.timeout(20_000),
+    });
+  }
+
+  /**
+   * 返信する。応答トークンは約1分で切れるので、切れていたらプッシュメッセージで送る（無料の通数を使う）。
+   * 送ったメッセージの ID を返す。
+   */
+  async reply(replyToken: string, groupId: string, messages: OutgoingMessage[]): Promise<string[]> {
+    const response = await this.#fetch(`${API}/message/reply`, {
+      method: "POST",
+      body: JSON.stringify({ replyToken, messages }),
+    });
+    if (response.status === 400) {
+      console.warn("応答メッセージを送れないため、プッシュで送ります", await response.text());
+      return this.push(groupId, messages);
+    }
+    return sentIds(response);
+  }
+
+  async push(groupId: string, messages: OutgoingMessage[]): Promise<string[]> {
+    return sentIds(
+      await this.#fetch(`${API}/message/push`, { method: "POST", body: JSON.stringify({ to: groupId, messages }) }),
+    );
+  }
+
+  async memberName(groupId: string, userId: string): Promise<string | null> {
+    const response = await this.#fetch(`${API}/group/${groupId}/member/${userId}`);
+    if (!response.ok) {
+      console.warn("メンバー名を取得できません", response.status);
+      return null;
+    }
+    return ((await response.json()) as { displayName: string }).displayName;
+  }
+
+  async content(messageId: string, preview = false): Promise<Image> {
+    const response = await this.#fetch(`${CONTENT_API}/message/${messageId}/content${preview ? "/preview" : ""}`);
+    if (!response.ok) throw new Error(`画像を取得できません: ${response.status}`);
+    return {
+      body: new Uint8Array(await response.arrayBuffer()),
+      contentType: response.headers.get("content-type")?.split(";")[0] ?? "image/jpeg",
+    };
+  }
+}
+
+async function sentIds(response: Response): Promise<string[]> {
+  if (!response.ok) throw new Error(`LINEへの送信に失敗しました: ${response.status} ${await response.text()}`);
+  const { sentMessages = [] } = (await response.json()) as { sentMessages?: { id: string }[] };
+  return sentMessages.map((m) => m.id);
 }

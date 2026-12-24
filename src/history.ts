@@ -1,222 +1,147 @@
-import { BOT_SENDER, SYSTEM_SENDER, idFromJst, isPlaceholder, jstFromId, termToMatch, toGrams } from "./text.ts";
+// メモリに読み込んだ全発言を探す・数える。AWS には触らない。
+import { idFromJst, jstFromId } from "./time.ts";
+
+export const BOT_SENDER = "（bot）";
+export const SYSTEM_SENDER = "（システム）";
 
 export interface Message {
   id: number;
   sender: string;
+  /** 本文。画像やスタンプは "[Photo]" "[Sticker]" など */
   text: string;
+  /** 画像の説明や、スタンプのキーワード */
+  note?: string;
+  /** 画像を保存してあれば true */
+  image?: boolean;
 }
 
 export interface Filter {
   keywords?: string[];
   match?: "all" | "any";
   senders?: string[];
+  kind?: "text" | "image" | "sticker";
   from?: string;
   to?: string;
 }
 
-const NOT_PEOPLE = `sender NOT IN ('${BOT_SENDER}', '${SYSTEM_SENDER}')`;
+export type GroupBy = "sender" | "year" | "month" | "hour" | "weekday";
 
-/** 発言を1件保存する。Webhook が再送されても二重には入らない。 */
-export async function saveMessage(
-  db: D1Database,
-  m: { firstId: number; sender: string; text: string; lineMessageId: string },
-): Promise<number> {
-  const statements = [
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO messages (id, sender, text, line_message_id)
-         SELECT COALESCE(MAX(id), ?1 - 1) + 1, ?2, ?3, ?4 FROM messages WHERE id BETWEEN ?1 AND ?1 + 999`,
-      )
-      .bind(m.firstId, m.sender, m.text, m.lineMessageId),
-    db.prepare("INSERT OR IGNORE INTO senders (name) SELECT ?1 WHERE ?1 <> ?2").bind(m.sender, BOT_SENDER),
-  ];
-  if (m.sender !== BOT_SENDER && !isPlaceholder(m.text)) {
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO messages_fts (rowid, grams)
-           SELECT id, ?1 FROM messages
-           WHERE line_message_id = ?2 AND NOT EXISTS (SELECT 1 FROM messages_fts WHERE rowid = messages.id)`,
-        )
-        .bind(toGrams(m.text), m.lineMessageId),
-    );
-  }
-  await db.batch(statements);
-  const row = await findByLineId(db, m.lineMessageId);
-  if (!row) throw new Error("保存した発言が見つかりません");
-  return row.id;
-}
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
 
-export function findByLineId(db: D1Database, lineMessageId: string): Promise<Message | null> {
-  return db
-    .prepare("SELECT id, sender, text FROM messages WHERE line_message_id = ?")
-    .bind(lineMessageId)
-    .first<Message>();
-}
+export const isPlaceholder = (text: string): boolean => /^\[[^\]\n]{1,20}\]$/.test(text);
+const isPerson = (m: Message): boolean => m.sender !== BOT_SENDER && m.sender !== SYSTEM_SENDER;
 
-/** 送信取り消しされた発言を消す。 */
-export async function deleteMessage(db: D1Database, lineMessageId: string): Promise<void> {
-  await db.batch([
-    db
-      .prepare("DELETE FROM messages_fts WHERE rowid = (SELECT id FROM messages WHERE line_message_id = ?)")
-      .bind(lineMessageId),
-    db.prepare("DELETE FROM messages WHERE line_message_id = ?").bind(lineMessageId),
-  ]);
-}
+/** 全角半角と大文字小文字をそろえ、空白を除く。 */
+export const normalize = (text: string): string => text.normalize("NFKC").toLowerCase().replace(/\s/g, "");
 
-/** 絞り込み条件を SQL にする。beforeId より前の発言だけを対象にする。 */
-function where(filter: Filter, beforeId: number): { from: string; sql: string; params: (string | number)[] } | null {
-  const clauses = [NOT_PEOPLE];
-  const params: (string | number)[] = [];
-  let from = "messages";
+export class History {
+  readonly messages: Message[];
+  readonly #searchable: string[];
 
-  const keywords = filter.keywords ?? [];
-  if (keywords.length > 0) {
-    const terms = keywords.map(termToMatch).filter((t) => t !== null);
-    if (terms.length === 0) return null;
-    from = "messages_fts JOIN messages ON messages.id = messages_fts.rowid";
-    clauses.push("messages_fts MATCH ?");
-    params.push(terms.join(filter.match === "any" ? " OR " : " AND "));
+  /** messages は id の昇順であること */
+  constructor(messages: Message[]) {
+    this.messages = messages;
+    this.#searchable = messages.map((m) => normalize(`${m.text} ${m.note ?? ""}`));
   }
 
-  const idColumn = keywords.length > 0 ? "messages_fts.rowid" : "messages.id";
-  const lower = filter.from ? idFromJst(filter.from) : null;
-  if (lower !== null) {
-    clauses.push(`${idColumn} >= ?`);
-    params.push(lower);
+  senders(): string[] {
+    return [...new Set(this.messages.filter(isPerson).map((m) => m.sender))];
   }
-  // to はその日（時刻つきならその分）を含む
-  const toStart = filter.to ? idFromJst(filter.to) : null;
-  const span = filter.to && filter.to.length > 10 ? 1000 : 24 * 60 * 1000;
-  clauses.push(`${idColumn} < ?`);
-  params.push(toStart === null ? beforeId : Math.min(beforeId, toStart + span));
 
-  if (filter.senders?.length) {
-    clauses.push("sender IN (SELECT value FROM json_each(?))");
-    params.push(JSON.stringify(filter.senders));
+  find(id: number): Message | undefined {
+    const i = this.#indexAtOrAfter(id);
+    return this.messages[i]?.id === id ? this.messages[i] : undefined;
   }
-  return { from, sql: clauses.join(" AND "), params };
+
+  /** 条件に合う、人の発言。古い順。 */
+  filter(f: Filter): Message[] {
+    const terms = (f.keywords ?? []).map(normalize).filter(Boolean);
+    // 検索できる文字のない語だけを渡されたときに、全件を返さない
+    if (f.keywords?.length && terms.length === 0) return [];
+    const senders = f.senders?.length ? new Set(f.senders) : null;
+    const from = parseBound(f.from, "from") ?? -Infinity;
+    const toStart = parseBound(f.to, "to");
+    // to はその日（時刻つきならその分）を含む
+    const to = toStart === null ? Infinity : toStart + (f.to!.trim().length > 10 ? MINUTE_MS : DAY_MS);
+
+    return this.messages.filter((m, i) => {
+      if (m.id < from || m.id >= to || !isPerson(m)) return false;
+      if (senders && !senders.has(m.sender)) return false;
+      if (f.kind === "image" && m.text !== "[Photo]") return false;
+      if (f.kind === "sticker" && m.text !== "[Sticker]") return false;
+      if (f.kind === "text" && isPlaceholder(m.text)) return false;
+      if (terms.length === 0) return true;
+      const text = this.#searchable[i]!;
+      return f.match === "any" ? terms.some((t) => text.includes(t)) : terms.every((t) => text.includes(t));
+    });
+  }
+
+  count(f: Filter, groupBy: GroupBy): [key: string, count: number][] {
+    const counts = new Map<string, number>();
+    for (const m of this.filter(f)) {
+      const key = groupKey(m, groupBy);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const entries = [...counts];
+    return groupBy === "sender" || groupBy === "weekday"
+      ? entries.sort((a, b) => b[1] - a[1])
+      : entries.sort((a, b) => a[0].localeCompare(b[0]));
+  }
+
+  /** ある発言と、その前後の流れ。 */
+  around(id: number, before: number, after: number): Message[] {
+    const i = this.#indexAtOrAfter(id);
+    if (this.messages[i]?.id !== id) return [];
+    return this.messages.slice(Math.max(0, i - before), i + after + 1);
+  }
+
+  before(id: number, count: number): Message[] {
+    const i = this.#indexAtOrAfter(id);
+    return this.messages.slice(Math.max(0, i - count), i);
+  }
+
+  #indexAtOrAfter(id: number): number {
+    let low = 0;
+    let high = this.messages.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (this.messages[mid]!.id < id) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
 }
 
-export async function searchMessages(
-  db: D1Database,
-  filter: Filter & { order?: "relevance" | "newest" | "oldest"; limit?: number },
-  beforeId: number,
-): Promise<{ total: number; messages: Message[] }> {
-  const w = where(filter, beforeId);
-  if (!w) return { total: 0, messages: [] };
-  const byRelevance = filter.order === "relevance" && (filter.keywords?.length ?? 0) > 0;
-  const order = byRelevance ? "messages_fts.rank" : `messages.id ${filter.order === "oldest" ? "ASC" : "DESC"}`;
-  const limit = Math.max(1, Math.min(60, Math.trunc(filter.limit ?? 30)));
-  const [total, rows] = await db.batch<{ n: number } | Message>([
-    db.prepare(`SELECT COUNT(*) AS n FROM ${w.from} WHERE ${w.sql}`).bind(...w.params),
-    db
-      .prepare(`SELECT messages.id, sender, text FROM ${w.from} WHERE ${w.sql} ORDER BY ${order} LIMIT ?`)
-      .bind(...w.params, limit),
-  ]);
-  return { total: (total!.results[0] as { n: number }).n, messages: rows!.results as Message[] };
+function parseBound(value: string | undefined, name: string): number | null {
+  if (!value) return null;
+  const id = idFromJst(value);
+  if (id === null) throw new Error(`${name} は YYYY-MM-DD か YYYY-MM-DD HH:MM で指定してください: ${value}`);
+  return id;
 }
 
-const JST = "CAST(messages.id / 1000 AS INTEGER) * 60, 'unixepoch'";
-const GROUPS = {
-  sender: "sender",
-  year: `strftime('%Y', ${JST})`,
-  month: `strftime('%Y-%m', ${JST})`,
-  hour: `strftime('%H', ${JST})`,
-  weekday: `substr('日月火水木金土', strftime('%w', ${JST}) + 1, 1)`,
-} as const;
-export type GroupBy = keyof typeof GROUPS;
-export const GROUP_KEYS = Object.keys(GROUPS) as GroupBy[];
-
-export async function countMessages(
-  db: D1Database,
-  filter: Filter & { group_by: GroupBy },
-  beforeId: number,
-): Promise<{ key: string; count: number }[]> {
-  const w = where(filter, beforeId);
-  if (!w) return [];
-  const order = filter.group_by === "year" || filter.group_by === "month" || filter.group_by === "hour" ? "key" : "count DESC";
-  const { results } = await db
-    .prepare(
-      `SELECT ${GROUPS[filter.group_by]} AS key, COUNT(*) AS count FROM ${w.from}
-       WHERE ${w.sql} GROUP BY key ORDER BY ${order} LIMIT 200`,
-    )
-    .bind(...w.params)
-    .all<{ key: string; count: number }>();
-  return results;
-}
-
-/** ある発言の前後の流れ。 */
-export async function getContext(
-  db: D1Database,
-  id: number,
-  before: number,
-  after: number,
-  beforeId: number,
-): Promise<Message[]> {
-  const clamp = (n: number) => Math.max(0, Math.min(40, Math.trunc(n)));
-  const [prev, next] = await db.batch<Message>([
-    db
-      .prepare("SELECT id, sender, text FROM messages WHERE id <= ? AND id < ? ORDER BY id DESC LIMIT ?")
-      .bind(id, beforeId, clamp(before) + 1),
-    db
-      .prepare("SELECT id, sender, text FROM messages WHERE id > ? AND id < ? ORDER BY id LIMIT ?")
-      .bind(id, beforeId, clamp(after)),
-  ]);
-  return [...prev!.results.reverse(), ...next!.results];
-}
-
-export async function listSenders(db: D1Database): Promise<string[]> {
-  const { results } = await db.prepare("SELECT name FROM senders ORDER BY name").all<{ name: string }>();
-  return results.map((r) => r.name).filter((n) => n !== SYSTEM_SENDER);
-}
-
-export interface Persona {
-  name: string;
-  senders: string[];
-  since: string;
-  style: string;
-}
-
-export async function loadPersona(db: D1Database): Promise<Persona | null> {
-  const { results } = await db.prepare("SELECT key, value FROM settings").all<{ key: string; value: string }>();
-  const s = Object.fromEntries(results.map((r) => [r.key, r.value]));
-  if (!s.persona_name || !s.persona_senders) return null;
-  return {
-    name: s.persona_name,
-    senders: JSON.parse(s.persona_senders) as string[],
-    since: s.persona_since ?? "2000-01-01",
-    style: s.persona_style ?? "",
-  };
-}
-
-/** 口調の手本にする本人の発言を、期間内の3か所から拾う。 */
-export async function sampleVoice(db: D1Database, persona: Persona, beforeId: number): Promise<string[]> {
-  const start = idFromJst(persona.since) ?? 0;
-  const pick = db.prepare(
-    `SELECT id, sender, text FROM messages
-     WHERE id >= ? AND id < ? AND sender IN (SELECT value FROM json_each(?))
-       AND length(text) BETWEEN 4 AND 120 AND text NOT LIKE '[%' AND text NOT LIKE '%http%'
-     ORDER BY id LIMIT 15`,
-  );
-  const rows = await db.batch<Message>(
-    [0, 1, 2].map((i) =>
-      pick.bind(
-        Math.floor(start + ((i + Math.random()) / 3) * Math.max(0, beforeId - start)),
-        beforeId,
-        JSON.stringify(persona.senders),
-      ),
-    ),
-  );
-  const unique = new Map(rows.flatMap((r) => r.results).map((m) => [m.id, m.text]));
-  return [...unique.values()];
+function groupKey(m: Message, groupBy: GroupBy): string {
+  const jst = jstFromId(m.id);
+  switch (groupBy) {
+    case "sender":
+      return m.sender;
+    case "year":
+      return jst.slice(0, 4);
+    case "month":
+      return jst.slice(0, 7);
+    case "hour":
+      return `${jst.slice(11, 13)}時`;
+    case "weekday":
+      return "日月火水木金土"[new Date(m.id).getUTCDay()]!;
+  }
 }
 
 export function formatMessages(messages: Message[], maxChars: number): string {
   return messages
     .map((m) => {
-      const text = m.text.length > maxChars ? `${m.text.slice(0, maxChars)}…（以下略）` : m.text;
-      return `#${m.id} ${jstFromId(m.id)} ${m.sender}: ${text}`;
+      const full = m.note ? `${m.text} ${m.note}` : m.text;
+      const text = full.length > maxChars ? `${full.slice(0, maxChars)}…（以下略）` : full;
+      return `#${m.id} ${jstFromId(m.id)} ${m.sender}: ${text}${m.image ? "（画像あり）" : ""}`;
     })
     .join("\n");
 }
