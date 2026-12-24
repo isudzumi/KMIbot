@@ -192,7 +192,18 @@ ${persona.style}
 次は${persona.name}の実際の発言です。言葉選び、文の長さ、テンションの手本にしてください。書かれた出来事を自分のこととして話したり、今の話題に持ち込んだりはしません。
 <voice_samples>
 ${lines.map((l) => `- ${oneLine(l)}`).join("\n")}
-</voice_samples>`;
+</voice_samples>${addressSection(persona)}`;
+}
+
+function addressSection(persona: Persona): string {
+  const entries = Object.entries(persona.addresses ?? {});
+  if (entries.length === 0) return "";
+  return `
+
+# メンバーの呼び方
+左が発言者名、右が${persona.name}の呼び方です。発言者名のままではなく、この呼び方をします。複数あれば場面で選び、毎回は名前を呼びません。
+${entries.map(([sender, how]) => `- ${sender}: ${how}`).join("\n")}
+- ここにない人は、会話での呼ばれ方に合わせる。`;
 }
 
 const RULES = (name: string) => `# 守ること

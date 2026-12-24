@@ -13,6 +13,8 @@ export interface Persona {
   since: string;
   /** 口調のまとめ */
   style: string;
+  /** 発言者名ごとの呼び方 */
+  addresses?: Record<string, string>;
 }
 
 /** 誰かの発言と、それへの本人の返し */

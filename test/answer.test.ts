@@ -43,6 +43,15 @@ test("調べ続けても、最後は道具なしで答えさせる", async () =>
   expect(requests.at(-1)!.tool_choice).toEqual({ type: "none" });
 });
 
+test("発言者ごとの呼び方を伝える", async () => {
+  const { client, requests } = fakeClient([{ stop_reason: "end_turn", content: [{ type: "text", text: "はい" }] }]);
+  await answerQuestion(client, models, history, { ...persona, addresses: { はなこ: "はなちゃん" } }, question);
+  await answerQuestion(client, models, history, persona, question);
+  const systems = requests.map((r) => JSON.stringify(r.system));
+  expect(systems[0]).toContain("- はなこ: はなちゃん");
+  expect(systems[1]).not.toContain("メンバーの呼び方");
+});
+
 test("拒否された応答は使わない", async () => {
   const { client } = fakeClient([{ stop_reason: "refusal", content: [{ type: "text", text: "途中" }] }]);
   await expect(answerQuestion(client, models, history, persona, question)).rejects.toThrow("refusal");
