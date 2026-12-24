@@ -7,6 +7,8 @@ export interface Persona {
   name: string;
   /** その人の、履歴での発言者名 */
   senders: string[];
+  /** 履歴に出てくるbotの発言者名。検索、集計、手本から除く */
+  botSenders?: string[];
   /** 今の口調になった日（YYYY-MM-DD）。これより前の発言は手本にしない */
   since: string;
   /** 口調のまとめ */

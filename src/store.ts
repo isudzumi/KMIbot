@@ -16,7 +16,7 @@ import {
   TransactWriteCommand,
   UpdateCommand,
 } from "@aws-sdk/lib-dynamodb";
-import { History, type Message } from "./history.ts";
+import { History, type Message, markBots } from "./history.ts";
 import { monthOf, monthsBetween } from "./time.ts";
 import type { Persona } from "./voice.ts";
 
@@ -211,7 +211,7 @@ async function queryMonth(month: string): Promise<Message[]> {
 }
 
 /** beforeId より前の全発言 */
-export async function loadHistory(beforeId: number): Promise<History> {
+export async function loadHistory(beforeId: number, botSenders: string[] = []): Promise<History> {
   imported ??= loadImported().catch((error) => {
     imported = undefined;
     throw error;
@@ -220,5 +220,6 @@ export async function loadHistory(beforeId: number): Promise<History> {
   const live = months.flat();
   // 書き出した履歴と、bot が直接受け取った発言の期間が重なっていたら、後者を使う
   const liveFrom = live[0] ? Math.floor(live[0].id / 60_000) * 60_000 : Infinity;
-  return new History([...old.filter((m) => m.id < liveFrom), ...live].filter((m) => m.id < beforeId));
+  const messages = [...old.filter((m) => m.id < liveFrom), ...live].filter((m) => m.id < beforeId);
+  return new History(markBots(messages, botSenders));
 }

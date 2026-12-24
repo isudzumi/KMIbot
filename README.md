@@ -61,12 +61,13 @@ LINEアプリでトーク履歴をテキストに書き出し、口調の設定�
 {
   "name": "呼び名",
   "senders": ["履歴での発言者名"],
+  "botSenders": ["履歴に出てくるbotの名前"],
   "since": "2024-01-01",
   "style": "口調のまとめ"
 }
 ```
 
-`since` より前の発言は口調の手本にしません。検索の対象にはなります。
+`botSenders` の発言は、メンバーの発言として扱わず、検索と集計と手本から除きます。`since` より前の発言は口調の手本にしません。検索の対象にはなります。
 
 ```sh
 npm run import -- --history data/history.txt --persona data/persona.json                        # 中身を確かめるだけ

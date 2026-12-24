@@ -47,7 +47,8 @@ async function handleQuestion(job: Extract<Job, { type: "question" }>, secrets: 
   let text: string;
   let images: OutgoingMessage[] = [];
   try {
-    const [history, persona] = await Promise.all([loadHistory(job.id), loadPersona()]);
+    const persona = await loadPersona();
+    const history = await loadHistory(job.id, persona.botSenders);
     const quoted = job.quotedId === null ? undefined : history.find(job.quotedId);
     const quotedImage: Image | null = quoted?.image ? await loadImage(quoted.id, true) : null;
     const answer = await answerQuestion(createClient(secrets.anthropicApiKey), models(), history, persona, {
@@ -77,7 +78,8 @@ async function handleSpontaneous(secrets: Secrets): Promise<void> {
   // 毎日呼ばれて、くじに当たった日だけ話す
   if (!secrets.allowedGroupId || Math.random() >= Number(process.env.SPONTANEOUS_PROBABILITY ?? 0)) return;
   const now = idFromEpochMs(Date.now());
-  const [history, persona] = await Promise.all([loadHistory(now), loadPersona()]);
+  const persona = await loadPersona();
+  const history = await loadHistory(now, persona.botSenders);
   const text = await saySomething(createClient(secrets.anthropicApiKey), models(), history, persona, now);
   const [sentId] = await new LineClient(secrets.lineAccessToken).push(secrets.allowedGroupId, [textMessage(text)]);
   await saveBotMessage(text, sentId);

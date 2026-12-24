@@ -30,7 +30,13 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MINUTE_MS = 60 * 1000;
 
 export const isPlaceholder = (text: string): boolean => /^\[[^\]\n]{1,20}\]$/.test(text);
-const isPerson = (m: Message): boolean => m.sender !== BOT_SENDER && m.sender !== SYSTEM_SENDER;
+const isPerson = (m: Message): boolean => !m.sender.endsWith(BOT_SENDER) && m.sender !== SYSTEM_SENDER;
+
+/** 履歴に残っているbotの発言に印をつけ、人の発言として扱われないようにする。 */
+export function markBots(messages: Message[], botSenders: string[]): Message[] {
+  const bots = new Set(botSenders);
+  return messages.map((m) => (bots.has(m.sender) ? { ...m, sender: `${m.sender}${BOT_SENDER}` } : m));
+}
 
 /** 全角半角と大文字小文字をそろえ、空白を除く。 */
 export const normalize = (text: string): string => text.normalize("NFKC").toLowerCase().replace(/\s/g, "");

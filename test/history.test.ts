@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { runTool } from "../src/claude.ts";
-import { BOT_SENDER, History, type Message, SYSTEM_SENDER } from "../src/history.ts";
+import { BOT_SENDER, History, type Message, SYSTEM_SENDER, markBots } from "../src/history.ts";
 import { idFromJst } from "../src/time.ts";
 import { type Persona, collectExchanges, sampleLines, sampleOpeners, seededRandom, similarExchanges } from "../src/voice.ts";
 
@@ -39,6 +39,14 @@ describe("検索", () => {
   test("種類で絞る", () => {
     expect(texts(history.filter({ kind: "image" }))).toEqual(["[Photo]"]);
     expect(history.filter({ kind: "text" })).toHaveLength(3);
+  });
+  test("履歴に残るbotの発言は、前後の会話にだけ出す", () => {
+    const marked = new History(markBots(history.messages, ["はなこ"]));
+    expect(marked.senders()).toEqual(["たろう"]);
+    expect(marked.count({ keywords: ["ラーメン"] }, "sender")).toEqual([["たろう", 1]]);
+    expect(marked.filter({ senders: ["はなこ"] })).toEqual([]);
+    const id = idFromJst("2025-01-01 10:01")!;
+    expect(runTool(marked, new Set(), "get_context", { id, before: 0, after: 0 })).toContain("はなこ（bot）: ");
   });
   test("数える", () => {
     expect(history.count({ keywords: ["ラーメン"] }, "sender")).toEqual([
